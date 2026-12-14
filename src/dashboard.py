@@ -1,6 +1,9 @@
+import time
+import joblib
 import matplotlib.pyplot as plt
 import pandas as pd
 import requests
+import shap
 import streamlit as st
 
 API_URL = "http://127.0.0.1:8000"
@@ -10,21 +13,68 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("Real-Time Fraud & Customer Churn Scoring Engine")
-st.caption("XGBoost + SMOTE Threshold Tuning | <50ms FastAPI Inference | SHAP Explainability & Cohort Retention")
+@st.cache_resource
+def load_local_engine():
+    bundle = joblib.load("models/risk_model_bundle.joblib")
+    explainer = shap.TreeExplainer(bundle["model"])
+    return bundle, explainer
 
-# Fetch live model health & tuned metrics
+def score_in_process(payload: dict):
+    bundle, explainer = load_local_engine()
+    model = bundle["model"]
+    feature_cols = bundle["feature_columns"]
+    threshold = bundle["threshold"]
+
+    t0 = time.perf_counter()
+    row = pd.DataFrame([payload])[feature_cols]
+    prob = float(model.predict_proba(row)[0, 1])
+    shap_vals = explainer.shap_values(row)[0]
+
+    contributions = [
+        {
+            "feature": feat,
+            "value": float(row.iloc[0][feat]),
+            "shap_impact": round(float(val), 4),
+        }
+        for feat, val in zip(feature_cols, shap_vals)
+    ]
+    contributions.sort(key=lambda x: abs(x["shap_impact"]), reverse=True)
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    if prob >= threshold:
+        tier = "HIGH"
+    elif prob >= threshold * 0.5:
+        tier = "MEDIUM"
+    else:
+        tier = "LOW"
+
+    return {
+        "risk_probability": round(prob, 4),
+        "is_high_risk": prob >= threshold,
+        "decision_threshold": round(threshold, 4),
+        "risk_tier": tier,
+        "inference_latency_ms": latency_ms,
+        "top_shap_drivers": contributions[:5],
+    }
+
+st.title("Real-Time Fraud & Customer Churn Scoring Engine")
+st.caption("XGBoost + SMOTE Threshold Tuning | <50ms Inference | TreeSHAP Explainability & Cohort Retention")
+
+# Use FastAPI if running locally, otherwise use cached in-process engine for Streamlit Cloud
+use_api = False
 try:
-    health = requests.get(f"{API_URL}/health", timeout=3).json()
+    health = requests.get(f"{API_URL}/health", timeout=0.6).json()
     metrics = health["model_metrics"]
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Holdout PR-AUC", f"{metrics['pr_auc']:.4f}")
-    m2.metric("Holdout ROC-AUC", f"{metrics['roc_auc']:.4f}")
-    m3.metric("Tuned F1 Threshold", f"{metrics['best_threshold']:.4f}")
-    m4.metric("F1 @ Tuned Threshold", f"{metrics['f1']:.4f}")
+    use_api = True
 except Exception:
-    st.error("FastAPI backend is offline. Start it with: `uvicorn src.api:app --host 127.0.0.1 --port 8000`")
-    st.stop()
+    bundle, _ = load_local_engine()
+    metrics = bundle["metrics"]
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Holdout PR-AUC", f"{metrics['pr_auc']:.4f}")
+m2.metric("Holdout ROC-AUC", f"{metrics['roc_auc']:.4f}")
+m3.metric("Tuned F1 Threshold", f"{metrics['best_threshold']:.4f}")
+m4.metric("F1 @ Tuned Threshold", f"{metrics['f1']:.4f}")
 
 st.divider()
 
@@ -52,7 +102,10 @@ payload = {
     "device_changed": device_changed,
 }
 
-resp = requests.post(f"{API_URL}/predict", json=payload, timeout=5).json()
+if use_api:
+    resp = requests.post(f"{API_URL}/predict", json=payload, timeout=5).json()
+else:
+    resp = score_in_process(payload)
 
 left_col, right_col = st.columns([1, 1.1])
 
@@ -61,7 +114,7 @@ with left_col:
     c1, c2, c3 = st.columns(3)
     c1.metric("Risk Probability", f"{resp['risk_probability'] * 100:.1f}%")
     c2.metric("Decision Tier", resp["risk_tier"])
-    c3.metric("API Inference Latency", f"{resp['inference_latency_ms']:.2f} ms")
+    c3.metric("Inference Latency", f"{resp['inference_latency_ms']:.2f} ms")
 
     if resp["is_high_risk"]:
         st.error(f"FLAGGED HIGH RISK (Probability {resp['risk_probability']:.4f} >= Tuned Threshold {resp['decision_threshold']:.4f})")
@@ -89,13 +142,12 @@ with right_col:
     cohort_sizes = cohort_counts[0]
     retention_pct = cohort_counts.div(cohort_sizes, axis=0) * 100.0
 
-    # Mask future months where a newer cohort hasn't elapsed yet
     for idx, cohort_label in enumerate(retention_pct.index):
         valid_months = len(retention_pct.index) - idx
         retention_pct.iloc[idx, valid_months:] = float("nan")
 
     fig_ret, ax_ret = plt.subplots(figsize=(6.5, 3.6))
-    for cohort_label in retention_pct.index[::2]:  # Plot every 2nd cohort for clean readability
+    for cohort_label in retention_pct.index[::2]:
         series = retention_pct.loc[cohort_label].dropna()
         ax_ret.plot(series.index, series.values, marker="o", linewidth=1.8, label=cohort_label)
 
